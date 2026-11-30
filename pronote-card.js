@@ -2,12 +2,12 @@
 /*
  * Pronote Card (FR)
  * Carte Home Assistant « Pronote » : emploi du temps, devoirs, évaluations (compétences), notes,
- * vie scolaire (absences, retards, punitions) et cantine, en onglets.
+ * vie scolaire (absences, retards, punitions), infos du collège / messagerie et cantine, en onglets.
  * Utilise les capteurs de l'intégration Pronote (hass-pronote).
  * Style verre, thème clair/sombre automatique, éditeur visuel, textes en français.
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -46,6 +46,7 @@ const TABS = [
   { id: "evaluations", label: "Évaluations", short: "Compét.", icon: "mdi:star-check-outline" },
   { id: "notes", label: "Notes", short: "Notes", icon: "mdi:numeric-10-box-outline" },
   { id: "vie", label: "Vie scolaire", short: "Vie sco.", icon: "mdi:account-school-outline" },
+  { id: "infos", label: "Infos & messages", short: "Infos", icon: "mdi:bullhorn-outline" },
   { id: "cantine", label: "Cantine", short: "Cantine", icon: "mdi:silverware-fork-knife" },
 ];
 
@@ -53,18 +54,23 @@ const DEFAULTS = {
   entity: "", // n'importe quel capteur Pronote de l'enfant (ex. sensor.pronote_croue_logan_class)
   name: "", // nom affiché (par défaut : prénom Pronote)
   image: "", // photo / avatar (ex. /local/image/Logan.jpg)
-  default_tab: "auto", // auto | edt | devoirs | evaluations | notes | vie | cantine
+  default_tab: "auto", // auto | edt | devoirs | evaluations | notes | vie | infos | cantine
   hide_empty_tabs: true,
   show_done_homework: true,
   homework_days: 14, // devoirs affichés sur N jours
   max_evaluations: 12,
+  show_discussions: true, // discussions de la messagerie dans l'onglet Infos
+  show_alarm: true, // pastille « réveil » (capteur next_alarm) dans l'en-tête
   theme: "auto", nuance: "theme", intensite: 1,
 };
 
 const SUFFIXES = ["class", "pronote_version", "today_s_timetable", "tomorrow_s_timetable", "next_day_s_timetable", "period_s_timetable",
   "homework", "period_s_homework", "grades", "absences", "evaluations", "averages", "punishments", "delays",
   "information_and_surveys", "timetable_ical_url", "next_alarm", "menus", "overall_average", "current_period", "periods",
-  "previous_periods", "active_periods", "server_status"];
+  "previous_periods", "active_periods", "server_status", "discussions"];
+// Capteurs qui existent aussi par période (ex. …_evaluations_trimestre_1)
+const PERIOD_SUFFIXES = ["evaluations", "absences", "delays", "punishments", "grades", "averages", "overall_average"];
+const SERVER = { maintenance: "Pronote en maintenance", error: "Pronote en erreur", unreachable: "Pronote injoignable" };
 
 // Niveaux de compétences Pronote → couleur
 const LEVELS = [
@@ -169,6 +175,20 @@ class PronoteCard extends HTMLElement {
   _attr(suffix, key) { const s = this._st(suffix); return s && s.attributes ? s.attributes[key] : undefined; }
   _list(suffix, key) { const v = this._attr(suffix, key); return Array.isArray(v) ? v : []; }
 
+  // Périodes disponibles (trimestres) : la période en cours (id "") puis celles qui ont leurs propres capteurs
+  _periods() {
+    const m = new Map();
+    [...this._list("active_periods", "periods"), ...this._list("previous_periods", "periods")].forEach((p) => { if (p && p.id && !m.has(p.id)) m.set(p.id, p); });
+    const cur = this._st("current_period"); const curId = cur && cur.attributes && cur.attributes.id;
+    const out = [...m.values()].map((p) => ({ ...p, cur: p.id === curId || p.is_current_period === true }))
+      .filter((p) => p.cur || PERIOD_SUFFIXES.some((s) => this._st(s + "_" + p.id)))
+      .sort((a, b) => (toDate(a.start) || 0) - (toDate(b.start) || 0))
+      .map((p) => ({ id: p.cur ? "" : p.id, name: cap(p.name || p.id) }));
+    if (!out.some((p) => p.id === "")) out.push({ id: "", name: (cur && cur.state) || "Période en cours" });
+    return out;
+  }
+  _ps(suffix, per) { return per ? suffix + "_" + per : suffix; }
+
   _isDark() {
     const t = this._config && this._config.theme;
     if (t === "dark") return true;
@@ -218,21 +238,31 @@ class PronoteCard extends HTMLElement {
     });
     const limit = new Date(now.getTime() + (Number(c.homework_days) || 14) * 86400000);
     const homework = hwAll.filter((h) => { const d = toDate(h.date); return !d || d <= limit; }).filter((h) => c.show_done_homework || !h.done);
-    const evaluations = this._list("evaluations", "evaluations");
-    const grades = this._list("grades", "grades");
-    const averages = this._list("averages", "averages");
-    const absences = this._list("absences", "absences");
-    const delays = this._list("delays", "delays");
-    const punishments = this._list("punishments", "punishments");
+    // Période choisie (sélecteur de trimestre) : "" = période en cours
+    const P = this._periods();
+    if (!P.some((p) => p.id === (this._per || ""))) this._per = "";
+    const per = this._per || "", ps = (s) => this._ps(s, per);
+    const perName = (P.find((p) => p.id === per) || {}).name || "";
+    const evaluations = this._list(ps("evaluations"), "evaluations");
+    const grades = this._list(ps("grades"), "grades");
+    const averages = this._list(ps("averages"), "averages");
+    const absences = this._list(ps("absences"), "absences");
+    const delays = this._list(ps("delays"), "delays");
+    const punishments = this._list(ps("punishments"), "punishments");
     const menus = this._list("menus", "menus");
     const infos = this._list("information_and_surveys", "information_and_surveys");
-    return { ttSuffix, lessons, days, dayKeys, autoDay, homework, evaluations, grades, averages, absences, delays, punishments, menus, infos };
+    const discussions = c.show_discussions ? this._list("discussions", "discussions") : [];
+    // Données présentes sur au moins une période (pour ne pas masquer un onglet vide en début de trimestre)
+    const any = (s, k) => P.some((p) => this._list(this._ps(s, p.id), k).length > 0);
+    return { ttSuffix, lessons, days, dayKeys, autoDay, homework, evaluations, grades, averages, absences, delays, punishments, menus, infos, discussions,
+      P, per, perName, ps, any };
   }
 
   _tabs(D) {
     const c = this._config;
-    const has = { edt: true, devoirs: true, evaluations: D.evaluations.length > 0, notes: D.grades.length + D.averages.length > 0,
-      vie: D.absences.length + D.delays.length + D.punishments.length > 0, cantine: D.menus.length > 0 };
+    const has = { edt: true, devoirs: true, evaluations: D.any("evaluations", "evaluations"), notes: D.any("grades", "grades") || D.any("averages", "averages"),
+      vie: D.any("absences", "absences") || D.any("delays", "delays") || D.any("punishments", "punishments"),
+      infos: D.infos.length + D.discussions.length > 0, cantine: D.menus.length > 0 };
     return TABS.filter((t) => !c.hide_empty_tabs || has[t.id]);
   }
 
@@ -320,7 +350,7 @@ class PronoteCard extends HTMLElement {
   _renderEvaluations(D) {
     const c = this._config;
     const evs = D.evaluations.slice().sort((a, b) => (toDate(b.date) || 0) - (toDate(a.date) || 0));
-    if (!evs.length) return `<div class="empty"><ha-icon icon="mdi:star-outline"></ha-icon>Aucune évaluation</div>`;
+    if (!evs.length) return `<div class="empty"><ha-icon icon="mdi:star-outline"></ha-icon>Aucune évaluation${D.perName ? ` · ${esc(D.perName)}` : ""}</div>`;
     // Bilan de la période par niveau
     const count = { 4: 0, 3: 0, 2: 0, 1: 0 };
     evs.forEach((e) => (e.acquisitions || []).forEach((a) => { const r = levelOf(a).rank; if (count[r] !== undefined) count[r]++; }));
@@ -341,9 +371,9 @@ class PronoteCard extends HTMLElement {
   }
 
   _renderNotes(D) {
-    const ov = this._st("overall_average");
+    const ov = this._st(D.ps("overall_average"));
     let html = "";
-    if (ov && ov.state && ov.state !== "unknown" && String(ov.state).trim()) html += `<div class="sub"><b>Moyenne générale</b><span class="big">${esc(ov.state)}</span></div>`;
+    if (ov && ov.state && !["unknown", "unavailable"].includes(ov.state) && String(ov.state).trim()) html += `<div class="sub"><b>Moyenne générale</b><span class="big">${esc(ov.state)}</span></div>`;
     if (D.averages.length) {
       html += `<div class="list">` + D.averages.map((a) => `<div class="ev row"><b>${esc(cap(a.subject))}</b><span class="note">${esc(a.average ?? "—")}</span>${a.class ? `<small>classe ${esc(a.class)}</small>` : ""}</div>`).join("") + `</div>`;
     }
@@ -384,6 +414,47 @@ class PronoteCard extends HTMLElement {
     return html;
   }
 
+  _renderInfos(D) {
+    const fd = (v) => { const d = toDate(v); return d ? this._fmtDay(d, { day: "numeric", month: "short" }) : ""; };
+    const clean = (t) => String(t || "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    let html = "";
+    const infos = D.infos.slice().sort((a, b) => (!!a.read - !!b.read) || ((toDate(b.creation_date || b.start_date) || 0) - (toDate(a.creation_date || a.start_date) || 0)));
+    if (infos.length) {
+      const nUnread = infos.filter((i) => !i.read).length;
+      html += `<div class="sub"><b>Informations du collège</b><span>${nUnread ? `${nUnread} non lue${nUnread > 1 ? "s" : ""}` : "Tout est lu ✓"}</span></div><div class="list">`;
+      infos.forEach((i, n) => {
+        const id = "inf-" + n, open = this._open.has(id);
+        const txt = clean(i.content), files = (i.attachments || []).filter((f) => safeUrl(f && f.url));
+        const long = txt.length > 140 || files.length;
+        const shown = open || !long ? txt : txt.replace(/\s+/g, " ").slice(0, 140) + "…";
+        const end = toDate(i.end_date);
+        html += `<div class="ev info ${i.read ? "" : "unread"}" ${long ? `data-open="${id}"` : ""}>
+          <div class="ln">${i.read ? "" : `<span class="nd"></span>`}<b>${esc(i.title || "Information")}</b>${i.category ? `<span class="tag">${esc(cap(i.category))}</span>` : ""}${i.survey ? `<span class="tag warn">Sondage</span>` : ""}<small>${esc(fd(i.creation_date || i.start_date))}</small></div>
+          <small class="by">${i.author ? `<ha-icon icon="mdi:account-tie"></ha-icon>${esc(i.author)}` : ""}${end && end > new Date() ? ` · jusqu'au ${esc(fd(end))}` : ""}</small>
+          ${shown ? `<div class="txt">${esc(shown).replace(/\n/g, "<br>")}</div>` : ""}
+          ${open && files.length ? `<div class="files">${files.map((f) => `<a href="${esc(safeUrl(f.url))}" target="_blank" rel="noopener"><ha-icon icon="mdi:paperclip"></ha-icon>${esc(f.name || "Pièce jointe")}</a>`).join("")}</div>` : ""}
+          ${long ? `<small class="more">${open ? "Réduire" : files.length ? `Lire la suite · ${files.length} pièce${files.length > 1 ? "s" : ""} jointe${files.length > 1 ? "s" : ""}` : "Lire la suite"}</small>` : ""}</div>`;
+      });
+      html += `</div>`;
+    }
+    if (D.discussions.length) {
+      const ds = D.discussions.slice().sort((a, b) => ((Number(b.unread) || 0) > 0) - ((Number(a.unread) || 0) > 0) || (!!a.closed - !!b.closed));
+      const shown = this._open.has("disc") ? ds : ds.slice(0, 4);
+      const nU = Number(this._attr("discussions", "unread_count")) || ds.filter((x) => Number(x.unread) > 0).length;
+      html += `<div class="sub"><b>Messagerie</b>${ds.length > 4 ? `<button class="more" data-open="disc">${this._open.has("disc") ? "Réduire" : `Voir les ${ds.length}`}</button>` : `<span>${nU ? `${nU} discussion${nU > 1 ? "s" : ""} non lue${nU > 1 ? "s" : ""}` : "Rien de nouveau"}</span>`}</div><div class="list">` + shown.map((x) => {
+        const u = Number(x.unread) || 0;
+        return `<div class="ev row ${u ? "unread" : ""}"><div class="dsc"><ha-icon icon="${u ? "mdi:email" : "mdi:email-open-outline"}"></ha-icon><div><b>${esc(x.subject || "Discussion")}</b><br><small>${esc(x.creator || "")}</small></div></div>
+          <span class="r">${u ? `<span class="tag now">${u} non lu${u > 1 ? "s" : ""}</span>` : ""}${x.closed ? `<span class="tag">Close</span>` : ""}</span></div>`;
+      }).join("") + `</div>`;
+    }
+    return html || `<div class="empty"><ha-icon icon="mdi:bullhorn-outline"></ha-icon>Aucune information</div>`;
+  }
+
+  _perBar(D) {
+    if (D.P.length < 2) return "";
+    return `<div class="pers">${D.P.map((p) => `<button class="per ${p.id === D.per ? "on" : ""}" data-per="${esc(p.id)}">${esc(p.name)}${p.id ? "" : `<small>en cours</small>`}</button>`).join("")}</div>`;
+  }
+
   _renderCantine(D) {
     if (!D.menus.length) return `<div class="empty"><ha-icon icon="mdi:food-off-outline"></ha-icon>Pas de menu publié</div>`;
     return D.menus.slice(0, 5).map((m) => {
@@ -415,17 +486,28 @@ class PronoteCard extends HTMLElement {
     const period = this._st("current_period");
     const todo = D.homework.filter((h) => !h.done).length;
     const nextTest = (D.days.get(D.autoDay) || []).some((l) => l.test);
-    const unread = Number(this._attr("information_and_surveys", "unread_count")) || 0;
+    const unreadInfo = Number(this._attr("information_and_surveys", "unread_count")) || D.infos.filter((i) => !i.read).length;
+    const unreadDisc = c.show_discussions ? Number(this._attr("discussions", "unread_count")) || 0 : 0;
+    const unread = unreadInfo + unreadDisc;
+    const now = new Date();
+    const al = this._st("next_alarm"), ad = al && toDate(al.state);
+    const alarmTxt = c.show_alarm && ad && ad > now && ad - now < 40 * 3600000 ? (dayKey(ad) === dayKey(now) ? "" : "Demain ") + this._hm(ad) : "";
+    const sv = this._st("server_status"), svTxt = sv && SERVER[sv.state];
+    const upd = toDate(a.updated_at);
     const imgOk = c.image && !/^\s*(javascript|vbscript|data:text)/i.test(String(c.image));
     const chips = [
       todo ? `<span class="chip ${todo ? "acc" : ""}"><ha-icon icon="mdi:notebook-edit-outline"></ha-icon>${todo} devoir${todo > 1 ? "s" : ""}</span>` : "",
       nextTest ? `<span class="chip warn"><ha-icon icon="mdi:alert-circle-outline"></ha-icon>Contrôle</span>` : "",
-      unread ? `<span class="chip"><ha-icon icon="mdi:email-outline"></ha-icon>${unread} info${unread > 1 ? "s" : ""}</span>` : "",
+      unread ? `<button class="chip acc" data-tab="infos"><ha-icon icon="mdi:email-outline"></ha-icon>${unread} non lu${unread > 1 ? "s" : ""}</button>` : "",
+      alarmTxt ? `<span class="chip" title="Réveil conseillé par Pronote"><ha-icon icon="mdi:alarm"></ha-icon>${esc(alarmTxt)}</span>` : "",
+      svTxt ? `<span class="chip bad" title="${upd ? `Données du ${esc(this._fmtDay(upd, { day: "numeric", month: "short" }))} à ${esc(this._hm(upd))}` : ""}"><ha-icon icon="mdi:server-off"></ha-icon>${esc(svTxt)}</span>` : "",
     ].join("");
     const body = { edt: () => this._renderEdt(D), devoirs: () => this._renderDevoirs(D), evaluations: () => this._renderEvaluations(D),
-      notes: () => this._renderNotes(D), vie: () => this._renderVie(D), cantine: () => this._renderCantine(D) }[this._tab]();
+      notes: () => this._renderNotes(D), vie: () => this._renderVie(D), infos: () => this._renderInfos(D), cantine: () => this._renderCantine(D) }[this._tab]();
+    const perBar = ["evaluations", "notes", "vie"].includes(this._tab) ? this._perBar(D) : "";
     const badge = (t) => {
-      const n = t.id === "devoirs" ? todo : t.id === "vie" ? D.punishments.filter((p) => (p.schedule || []).some((s) => toDate(s.start) >= new Date())).length : 0;
+      const n = t.id === "devoirs" ? todo : t.id === "infos" ? unread
+        : t.id === "vie" ? this._list("punishments", "punishments").filter((p) => (p.schedule || []).some((s) => toDate(s.start) >= new Date())).length : 0;
       return n ? `<em>${n}</em>` : "";
     };
 
@@ -442,13 +524,22 @@ class PronoteCard extends HTMLElement {
           background:var(--pc-bg); box-shadow:var(--pc-shadow); overflow:hidden; }
         ha-icon { --mdc-icon-size:1.1em; flex:none; }
         button { font:inherit; color:inherit; cursor:pointer; border:0; background:none; padding:0; -webkit-tap-highlight-color:transparent; }
-        .head { display:flex; align-items:center; gap:12px; }
+        .head { display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap; }
         .av { width:48px; height:48px; border-radius:50%; flex:none; display:grid; place-items:center; overflow:hidden; background:var(--pc-fill); border:2px solid var(--pc-acc); color:var(--pc-acc); }
         .av img { width:100%; height:100%; object-fit:cover; } .av ha-icon { --mdc-icon-size:26px; }
-        .hn { flex:1; min-width:0; } .hn b { font-size:1.15em; font-weight:700; display:block; }
+        .hn { flex:1; min-width:9em; } .hn b { font-size:1.15em; font-weight:700; display:block; }
         .hn small { color:var(--pc-muted); font-size:.8em; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
         .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:flex-end; }
         .chip { display:inline-flex; align-items:center; gap:4px; padding:.3em .7em; border-radius:2em; font-size:.78em; font-weight:650; background:var(--pc-glass); border:1px solid var(--pc-glass-b); }
+        .chip.bad { color:var(--pc-bad); border-color:color-mix(in srgb,var(--pc-bad) 45%,transparent); } button.chip { cursor:pointer; }
+        .pers { display:flex; gap:4px; padding:3px; border-radius:12px; background:var(--pc-fill); width:fit-content; max-width:100%; overflow-x:auto; scrollbar-width:none; }
+        .per { padding:.3em .8em; border-radius:9px; font-size:.78em; font-weight:650; color:var(--pc-muted); white-space:nowrap; display:flex; align-items:baseline; gap:4px; }
+        .per small { font-size:.8em; font-weight:500; opacity:.8; } .per.on { background:var(--pc-glass); color:var(--pc-acc); border:1px solid var(--pc-glass-b); box-shadow:0 1px 4px rgba(0,0,0,.1); }
+        .ev.info[data-open] { cursor:pointer; } .ev.unread { border-color:color-mix(in srgb,var(--pc-acc) 50%,transparent); }
+        .nd { width:8px; height:8px; border-radius:50%; background:var(--pc-acc); flex:none; }
+        .ev .by { color:var(--pc-muted); font-size:.76em; display:flex; align-items:center; gap:3px; } .ev .by ha-icon { --mdc-icon-size:1em; }
+        .dsc { display:flex; align-items:center; gap:10px; min-width:0; } .dsc ha-icon { color:var(--pc-muted); } .ev.unread .dsc ha-icon { color:var(--pc-acc); }
+        .dsc b { font-size:.88em; }
         .chip.acc { color:var(--pc-acc); border-color:color-mix(in srgb,var(--pc-acc) 45%,transparent); } .chip.warn { color:var(--pc-warn); border-color:color-mix(in srgb,var(--pc-warn) 45%,transparent); }
         .tabs { display:flex; gap:4px; padding:4px; border-radius:14px; background:var(--pc-fill); overflow-x:auto; scrollbar-width:none; }
         .tabs::-webkit-scrollbar { display:none; }
@@ -483,7 +574,7 @@ class PronoteCard extends HTMLElement {
         .lesson.current { border-color:var(--pc-acc); box-shadow:inset 0 0 1.6em color-mix(in srgb,var(--pc-acc) 18%,transparent); }
         .lunch { display:flex; align-items:center; gap:8px; padding:.45em .7em; font-size:.82em; color:var(--pc-muted); background:transparent; border-style:dashed; }
         .lunch .lt { margin-left:auto; font-size:.9em; }
-        .tag { display:inline-flex; align-items:center; gap:2px; font-size:.7em; font-weight:700; padding:.15em .55em; border-radius:1em; background:var(--pc-fill); color:var(--pc-muted); width:fit-content; }
+        .tag { display:inline-flex; align-items:center; gap:2px; font-size:.7em; font-weight:700; padding:.15em .55em; border-radius:1em; background:var(--pc-fill); color:var(--pc-muted); width:fit-content; white-space:nowrap; }
         .tag.warn { color:var(--pc-warn); background:color-mix(in srgb,var(--pc-warn) 16%,transparent); } .tag.bad { color:var(--pc-bad); background:color-mix(in srgb,var(--pc-bad) 14%,transparent); }
         .tag.ok { color:var(--pc-ok); background:color-mix(in srgb,var(--pc-ok) 14%,transparent); } .tag.now { color:#fff; background:var(--pc-acc); }
         .bad { color:var(--pc-bad); }
@@ -518,13 +609,14 @@ class PronoteCard extends HTMLElement {
             <div class="chips">${chips}</div>
           </div>
           <div class="tabs">${tabs.map((t) => `<button class="tab ${t.id === this._tab ? "on" : ""}" data-tab="${t.id}"><ha-icon icon="${t.icon}"></ha-icon><span class="lg">${t.label}</span><span class="sh">${t.short}</span>${badge(t)}</button>`).join("")}</div>
-          <div class="body">${body}</div>
+          <div class="body">${perBar}${body}</div>
         </div>
       </ha-card>`;
 
     const root = this.shadowRoot;
     root.querySelectorAll("[data-hwday]").forEach((b) => b.addEventListener("click", () => { this._hwDay = b.dataset.hwday; this._render(); }));
     root.querySelectorAll("[data-day]").forEach((b) => b.addEventListener("click", () => { this._day = b.dataset.day; this._render(); }));
+    root.querySelectorAll("[data-per]").forEach((b) => b.addEventListener("click", () => { this._per = b.dataset.per; this._open.delete("abs"); this._open.delete("del"); this._render(); }));
     root.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => { this._tab = b.dataset.tab; this._render(); }));
     root.querySelectorAll("[data-open]").forEach((el) => el.addEventListener("click", (ev) => {
       if (ev.target.closest("a")) return;
@@ -538,6 +630,7 @@ const LABELS = { ...GV_LABELS,
   entity: "Capteur Pronote de l'enfant (n'importe lequel, ex. …_class)", name: "Nom affiché (facultatif)", image: "Photo / avatar (ex. /local/image/Logan.jpg)",
   default_tab: "Onglet à l'ouverture", hide_empty_tabs: "Masquer les onglets vides", show_done_homework: "Afficher les devoirs faits",
   homework_days: "Devoirs affichés sur (jours)", max_evaluations: "Nombre d'évaluations affichées", theme: "Thème",
+  show_discussions: "Afficher la messagerie (onglet Infos)", show_alarm: "Pastille « réveil » dans l'en-tête",
 };
 
 class PronoteCardEditor extends HTMLElement {
@@ -556,6 +649,7 @@ class PronoteCardEditor extends HTMLElement {
       { type: "grid", name: "", schema: [{ name: "name", selector: { text: {} } }, { name: "image", selector: { text: {} } }] },
       { name: "default_tab", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (cours le matin, devoirs après 16 h)" }, ...TABS.map((t) => ({ value: t.id, label: t.label }))] } } },
       { type: "grid", name: "", schema: [{ name: "hide_empty_tabs", selector: { boolean: {} } }, { name: "show_done_homework", selector: { boolean: {} } }] },
+      { type: "grid", name: "", schema: [{ name: "show_discussions", selector: { boolean: {} } }, { name: "show_alarm", selector: { boolean: {} } }] },
       { type: "grid", name: "", schema: [{ name: "homework_days", selector: { number: { min: 1, max: 60, mode: "box" } } }, { name: "max_evaluations", selector: { number: { min: 1, max: 50, mode: "box" } } }] },
       { name: "theme", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (thème de Home Assistant)" }, { value: "light", label: "Clair" }, { value: "dark", label: "Sombre" }] } } },
       ...GV_FIELDS,
@@ -575,7 +669,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "pronote-card",
   name: "Pronote Card (FR)",
-  description: "Pronote en une carte : emploi du temps, devoirs, compétences, notes, vie scolaire et cantine, en onglets.",
+  description: "Pronote en une carte : emploi du temps, devoirs, compétences, notes, vie scolaire, infos & messages et cantine, en onglets.",
   preview: true,
 });
 
